@@ -46,6 +46,32 @@ pub struct TTSModel {
     pub ldim: usize,
     /// Device
     pub device: Device,
+    /// Latent frames decoded per Mimi call after the first frame (which is always decoded
+    /// alone so streaming starts at once). Larger batches amortize per-call overhead in the
+    /// decoder; 1 decodes frame by frame.
+    pub mimi_decode_batch: usize,
+}
+
+/// Options for `TTSModel::from_local_files_with_options`.
+#[derive(Debug, Clone, Copy)]
+pub struct LoadOptions {
+    /// Build the Mimi encoder. Only needed to clone a voice from audio
+    /// (`get_voice_state` and friends); precomputed `.safetensors` voices do not use it.
+    pub with_encoder: bool,
+    /// Memory-map the weights file instead of reading it into memory first, so the file's
+    /// bytes and the model's tensors are never both resident and unused tensors are never
+    /// read. The file stays open (and on Windows cannot be replaced) while the model lives.
+    pub mmap: bool,
+}
+
+impl Default for LoadOptions {
+    /// Matches `from_local_files`: encoder built, weights read into memory.
+    fn default() -> Self {
+        Self {
+            with_encoder: true,
+            mmap: false,
+        }
+    }
 }
 
 impl TTSModel {
@@ -113,13 +139,39 @@ impl TTSModel {
         tokenizer_path: P,
         device: &Device,
     ) -> Result<Self> {
+        Self::from_local_files_with_options(
+            config_path,
+            weights_path,
+            tokenizer_path,
+            device,
+            LoadOptions::default(),
+        )
+    }
+
+    /// `from_local_files` with control over what is loaded and how (see `LoadOptions`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn from_local_files_with_options<P: AsRef<std::path::Path>>(
+        config_path: P,
+        weights_path: P,
+        tokenizer_path: P,
+        device: &Device,
+        options: LoadOptions,
+    ) -> Result<Self> {
         let config = load_config(config_path)?;
         let temp = config.default_temperature.unwrap_or(defaults::TEMPERATURE);
         let eos_threshold = config
             .default_eos_threshold
             .unwrap_or(defaults::EOS_THRESHOLD);
-        let tensors = candle_core::safetensors::load(weights_path, device)?;
-        let vb = VarBuilder::from_tensors(tensors, DType::F32, device);
+        let vb = if options.mmap {
+            // SAFETY: the weights file must not change while mapped. It is a read-only model
+            // asset, and Windows refuses writes to a file that is mapped.
+            unsafe {
+                VarBuilder::from_mmaped_safetensors(&[weights_path.as_ref()], DType::F32, device)?
+            }
+        } else {
+            let tensors = candle_core::safetensors::load(weights_path, device)?;
+            VarBuilder::from_tensors(tensors, DType::F32, device)
+        };
         let conditioner = LUTConditioner::new(
             config.flow_lm.lookup_table.n_bins,
             tokenizer_path.as_ref(),
@@ -135,6 +187,7 @@ impl TTSModel {
             None,
             conditioner,
             vb,
+            options.with_encoder,
         )
     }
 
@@ -256,6 +309,7 @@ impl TTSModel {
                 noise_clamp,
                 conditioner,
                 vb,
+                true,
             )
         }
 
@@ -305,10 +359,12 @@ impl TTSModel {
             None,
             conditioner,
             vb,
+            true,
         )
     }
 
     /// Internal helper to build model from config and VarBuilder
+    #[allow(clippy::too_many_arguments)]
     fn from_config_and_vb(
         config: Config,
         temp: f32,
@@ -317,6 +373,7 @@ impl TTSModel {
         noise_clamp: Option<f32>,
         conditioner: LUTConditioner,
         vb: VarBuilder,
+        with_encoder: bool,
     ) -> Result<Self> {
         let device = vb.device().clone();
 
@@ -371,21 +428,25 @@ impl TTSModel {
 
         // Build Mimi components
         let seanet_cfg = &config.mimi.seanet;
-        let encoder = SEANetEncoder::new(
-            seanet_cfg.channels,
-            seanet_cfg.dimension,
-            seanet_cfg.n_filters,
-            seanet_cfg.n_residual_layers,
-            &seanet_cfg.ratios,
-            seanet_cfg.kernel_size,
-            seanet_cfg.residual_kernel_size,
-            seanet_cfg.last_kernel_size,
-            seanet_cfg.dilation_base,
-            &seanet_cfg.pad_mode,
-            seanet_cfg.compress,
-            "mimi.encoder",
-            vb.pp("mimi.encoder"),
-        )?;
+        let encoder = if !with_encoder {
+            None
+        } else {
+            Some(SEANetEncoder::new(
+                seanet_cfg.channels,
+                seanet_cfg.dimension,
+                seanet_cfg.n_filters,
+                seanet_cfg.n_residual_layers,
+                &seanet_cfg.ratios,
+                seanet_cfg.kernel_size,
+                seanet_cfg.residual_kernel_size,
+                seanet_cfg.last_kernel_size,
+                seanet_cfg.dilation_base,
+                &seanet_cfg.pad_mode,
+                seanet_cfg.compress,
+                "mimi.encoder",
+                vb.pp("mimi.encoder"),
+            )?)
+        };
 
         let dec_seanet_cfg = config
             .mimi
@@ -409,19 +470,23 @@ impl TTSModel {
         )?;
 
         let mimi_tr_cfg = &config.mimi.transformer;
-        let encoder_transformer = ProjectedTransformer::new(
-            mimi_tr_cfg.input_dimension,
-            mimi_tr_cfg.output_dimensions.clone(),
-            mimi_tr_cfg.d_model,
-            mimi_tr_cfg.num_heads,
-            mimi_tr_cfg.num_layers,
-            mimi_tr_cfg.layer_scale as f32,
-            mimi_tr_cfg.context,
-            mimi_tr_cfg.max_period as f32,
-            mimi_tr_cfg.dim_feedforward,
-            "mimi.encoder_transformer",
-            vb.pp("mimi.encoder_transformer"),
-        )?;
+        let encoder_transformer = if !with_encoder {
+            None
+        } else {
+            Some(ProjectedTransformer::new(
+                mimi_tr_cfg.input_dimension,
+                mimi_tr_cfg.output_dimensions.clone(),
+                mimi_tr_cfg.d_model,
+                mimi_tr_cfg.num_heads,
+                mimi_tr_cfg.num_layers,
+                mimi_tr_cfg.layer_scale as f32,
+                mimi_tr_cfg.context,
+                mimi_tr_cfg.max_period as f32,
+                mimi_tr_cfg.dim_feedforward,
+                "mimi.encoder_transformer",
+                vb.pp("mimi.encoder_transformer"),
+            )?)
+        };
 
         let dec_tr_cfg = config
             .mimi
@@ -485,6 +550,7 @@ impl TTSModel {
             dim,
             ldim,
             device,
+            mimi_decode_batch: 1,
         })
     }
 
@@ -540,7 +606,7 @@ impl TTSModel {
         //   transformer.layers.{i}.self_attn/cache: [2, B, T, H, D]
         //   transformer.layers.{i}.self_attn/offset: [1]
         use crate::voice_state::{
-            AttentionCursor, ATTN_K_BUF_KEY, ATTN_V_BUF_KEY, write_attention_cursor,
+            ATTN_K_BUF_KEY, ATTN_V_BUF_KEY, AttentionCursor, write_attention_cursor,
         };
         let mut flow_state = init_states(1, 1000);
         for (key, cache) in &tensors {
@@ -1115,7 +1181,12 @@ impl TTSModel {
         let empty_text_embeddings =
             Tensor::zeros((1, 0, model.dim), DType::F32, &model.device).unwrap();
 
-        Box::new((0..max_gen_len).map_while(move |step| {
+        // Quantized latents waiting to be decoded together, and the step of the first one.
+        let decode_batch = model.mimi_decode_batch.max(1);
+        let mut pending: Vec<Tensor> = Vec::with_capacity(decode_batch);
+        let mut pending_start = 0usize;
+
+        let frames = (0..max_gen_len).map_while(move |step| {
             if finished {
                 return None;
             }
@@ -1141,28 +1212,21 @@ impl TTSModel {
                 Err(e) => return Some(Err(anyhow::anyhow!(e))),
             };
 
-            let audio_frame = match (|| -> Result<Tensor> {
+            let quantized = match (|| -> Result<Tensor> {
                 let next_latent_denorm = next_latent
                     .broadcast_mul(&model.flow_lm.emb_std)?
                     .broadcast_add(&model.flow_lm.emb_mean)?;
 
                 let mimi_input = next_latent_denorm.unsqueeze(1)?.transpose(1, 2)?;
-                let quantized = model.mimi.quantize(&mimi_input)?;
-                let audio = tracing::info_span!("mimi.decode_from_latent", step = step)
-                    .in_scope(|| {
-                        model
-                            .mimi
-                            .decode_from_latent(&quantized, &mut mimi_state, step)
-                    })
-                    .map_err(|e| anyhow::anyhow!(e))?;
-
-                // Removed redundant increment_steps("offset") for mimi
-
-                Ok(audio)
+                Ok(model.mimi.quantize(&mimi_input)?)
             })() {
-                Ok(frame) => frame,
+                Ok(q) => q,
                 Err(e) => return Some(Err(e)),
             };
+            if pending.is_empty() {
+                pending_start = step;
+            }
+            pending.push(quantized);
 
             if is_eos && eos_step.is_none() {
                 eos_step = Some(step);
@@ -1178,8 +1242,37 @@ impl TTSModel {
 
             // Removed redundant increment_steps("offset") for FlowLM - handled by attention state
 
-            Some(Ok(audio_frame))
-        }))
+            // Decode the first frame alone so audio starts at once, then in batches. Always
+            // flush on the last step so no latent is left undecoded.
+            let flush =
+                step == 0 || pending.len() >= decode_batch || finished || step + 1 == max_gen_len;
+            if !flush {
+                return Some(Ok(None));
+            }
+            let decoded = (|| -> Result<Tensor> {
+                let latents = if pending.len() == 1 {
+                    pending.pop().expect("one pending latent")
+                } else {
+                    let cat = Tensor::cat(&pending, 2)?;
+                    pending.clear();
+                    cat
+                };
+                // Mimi's streaming convolutions and attention take any number of frames; only
+                // `step == 0` is special (initial padding), and only the first frame is decoded
+                // at step 0.
+                let audio = tracing::info_span!("mimi.decode_from_latent", step = pending_start)
+                    .in_scope(|| {
+                        model
+                            .mimi
+                            .decode_from_latent(&latents, &mut mimi_state, pending_start)
+                    })
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                Ok(audio)
+            })();
+            Some(decoded.map(Some))
+        });
+
+        Box::new(frames.filter_map(|r| r.transpose()))
     }
 
     /// Generate audio stream from long text by segmenting it

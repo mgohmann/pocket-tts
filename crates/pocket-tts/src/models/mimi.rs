@@ -38,9 +38,12 @@ impl Quantizer {
 
 #[derive(Clone)]
 pub struct MimiModel {
-    pub encoder: SEANetEncoder,
+    /// `None` when loaded decode-only (see `LoadOptions::with_encoder`); only encoding audio
+    /// (voice cloning from a WAV) needs it.
+    pub encoder: Option<SEANetEncoder>,
     pub decoder: SEANetDecoder,
-    pub encoder_transformer: ProjectedTransformer,
+    /// `None` when loaded decode-only, like `encoder`.
+    pub encoder_transformer: Option<ProjectedTransformer>,
     pub decoder_transformer: ProjectedTransformer,
     pub quantizer: Quantizer,
     pub downsample: Option<ConvDownsample1d>,
@@ -69,9 +72,9 @@ impl MimiModel {
         vb: VarBuilder,
     ) -> Result<Self> {
         Self::new_with_dims(
-            encoder,
+            Some(encoder),
             decoder,
-            encoder_transformer,
+            Some(encoder_transformer),
             decoder_transformer,
             frame_rate,
             encoder_frame_rate,
@@ -89,9 +92,9 @@ impl MimiModel {
 
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_dims(
-        encoder: SEANetEncoder,
+        encoder: Option<SEANetEncoder>,
         decoder: SEANetDecoder,
-        encoder_transformer: ProjectedTransformer,
+        encoder_transformer: Option<ProjectedTransformer>,
         decoder_transformer: ProjectedTransformer,
         frame_rate: f64,
         encoder_frame_rate: f64,
@@ -170,8 +173,14 @@ impl MimiModel {
             x.clone()
         };
 
-        let mut emb = self.encoder.forward(&x, model_state, step)?;
-        let mut embs = self.encoder_transformer.forward(&emb, model_state, step)?;
+        let (Some(encoder), Some(encoder_transformer)) = (&self.encoder, &self.encoder_transformer)
+        else {
+            return Err(candle_core::Error::Msg(
+                "Mimi encoder not loaded: this model was loaded decode-only".to_string(),
+            ));
+        };
+        let mut emb = encoder.forward(&x, model_state, step)?;
+        let mut embs = encoder_transformer.forward(&emb, model_state, step)?;
         emb = embs.remove(0);
 
         if let Some(down) = &self.downsample {

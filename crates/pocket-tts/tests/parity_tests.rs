@@ -264,7 +264,7 @@ fn test_mimi_latents_parity() {
 
     // Layer 0: Conv
     let layer0_out = if let Some(layer0_ref) = tensors.get("layer0_out") {
-        let out = model.mimi.encoder.layers[0]
+        let out = model.mimi.encoder.as_ref().unwrap().layers[0]
             .forward(&audio, &mut state, 0)
             .expect("layer0 failed");
         println!(
@@ -275,14 +275,14 @@ fn test_mimi_latents_parity() {
         assert_tensors_approx_eq(&out, layer0_ref, 2e-2);
         out
     } else {
-        model.mimi.encoder.layers[0]
+        model.mimi.encoder.as_ref().unwrap().layers[0]
             .forward(&audio, &mut state, 0)
             .expect("layer0 failed")
     };
 
     // Layer 1: Resnet
     let layer1_out = if let Some(layer1_ref) = tensors.get("layer1_out") {
-        let out = model.mimi.encoder.layers[1]
+        let out = model.mimi.encoder.as_ref().unwrap().layers[1]
             .forward(&layer0_out, &mut state, 0)
             .expect("layer1 failed");
         println!(
@@ -293,14 +293,14 @@ fn test_mimi_latents_parity() {
         assert_tensors_approx_eq(&out, layer1_ref, 2e-2);
         out
     } else {
-        model.mimi.encoder.layers[1]
+        model.mimi.encoder.as_ref().unwrap().layers[1]
             .forward(&layer0_out, &mut state, 0)
             .expect("layer1 failed")
     };
 
     // Layer 2: ELU
     let layer2_out = if let Some(layer2_ref) = tensors.get("layer2_out") {
-        let out = model.mimi.encoder.layers[2]
+        let out = model.mimi.encoder.as_ref().unwrap().layers[2]
             .forward(&layer1_out, &mut state, 0)
             .expect("layer2 failed");
         println!(
@@ -311,14 +311,14 @@ fn test_mimi_latents_parity() {
         assert_tensors_approx_eq(&out, layer2_ref, 2e-2);
         out
     } else {
-        model.mimi.encoder.layers[2]
+        model.mimi.encoder.as_ref().unwrap().layers[2]
             .forward(&layer1_out, &mut state, 0)
             .expect("layer2 failed")
     };
 
     // Layer 3: Downsample (ratio 4)
     let _layer3_out = if let Some(layer3_ref) = tensors.get("layer3_out") {
-        let out = model.mimi.encoder.layers[3]
+        let out = model.mimi.encoder.as_ref().unwrap().layers[3]
             .forward(&layer2_out, &mut state, 0)
             .expect("layer3 failed");
         println!(
@@ -329,7 +329,7 @@ fn test_mimi_latents_parity() {
         assert_tensors_approx_eq(&out, layer3_ref, 2e-2);
         out
     } else {
-        model.mimi.encoder.layers[3]
+        model.mimi.encoder.as_ref().unwrap().layers[3]
             .forward(&layer2_out, &mut state, 0)
             .expect("layer3 failed")
     };
@@ -340,6 +340,8 @@ fn test_mimi_latents_parity() {
         let seanet_out = model
             .mimi
             .encoder
+            .as_ref()
+            .expect("loaded with the encoder")
             .forward(&audio, &mut state, 0)
             .expect("seanet failed");
         println!(
@@ -355,12 +357,16 @@ fn test_mimi_latents_parity() {
         let seanet_out = model
             .mimi
             .encoder
+            .as_ref()
+            .expect("loaded with the encoder")
             .forward(&audio, &mut state, 0)
             .expect("seanet failed");
         let mut tr_state = init_states(1, 1000);
         let mut embs = model
             .mimi
             .encoder_transformer
+            .as_ref()
+            .expect("loaded with the encoder")
             .forward(&seanet_out, &mut tr_state, 0)
             .expect("tr failed");
         let tr_out = embs.remove(0);
